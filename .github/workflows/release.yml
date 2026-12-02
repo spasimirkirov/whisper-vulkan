@@ -1,0 +1,94 @@
+name: Release
+
+# Builds whisper.cpp with Vulkan for Windows x64 (whisper.cpp publishes no such build) and
+# publishes it as a GitHub release named after the whisper.cpp tag. Pal Engine downloads
+# whisper-vulkan-bin-x64.zip from the release whose tag matches its own WHISPER_CPP_RELEASE.
+# Run it by hand (Actions > Release > Run workflow) or push a tag like v1.8.2.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      whisper_tag:
+        description: whisper.cpp tag to build
+        required: true
+        default: v1.8.2
+
+permissions:
+  contents: write
+
+env:
+  WHISPER_TAG: ${{ github.event.inputs.whisper_tag || github.ref_name }}
+  VULKAN_VERSION: 1.4.313.2
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out whisper.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ env.WHISPER_TAG }}
+          path: whisper.cpp
+
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          curl.exe -fL -o $installer "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\bin"
+
+      - name: Build
+        shell: pwsh
+        working-directory: whisper.cpp
+        # GGML_NATIVE=OFF: the build runs on any x64 CPU with AVX2, not only on the runner's.
+        run: |
+          cmake -S . -B build -A x64 `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
+            -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON -DWHISPER_BUILD_SERVER=ON `
+            -DBUILD_SHARED_LIBS=ON
+          cmake --build build --config Release -j 4
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "package\whisper-vulkan"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item whisper.cpp\build\bin\Release\*.exe $out
+          Copy-Item whisper.cpp\build\bin\Release\*.dll $out
+          Copy-Item whisper.cpp\LICENSE "$out\LICENSE-whisper.cpp.txt"
+          # vulkan-1.dll comes with the graphics driver: never shipped.
+          Remove-Item "$out\vulkan-1.dll" -ErrorAction SilentlyContinue
+          foreach ($exe in 'whisper-cli.exe', 'whisper-server.exe') {
+            if (-not (Test-Path "$out\$exe")) { throw "$exe was not built" }
+          }
+          Get-ChildItem $out | Format-Table Name, Length
+          Compress-Archive -Path $out -DestinationPath whisper-vulkan-bin-x64.zip -Force
+          (Get-FileHash whisper-vulkan-bin-x64.zip -Algorithm SHA256).Hash.ToLower() | Out-File -Encoding ascii whisper-vulkan-bin-x64.zip.sha256
+
+      - name: Smoke test
+        shell: pwsh
+        # The runner has no graphics card; the SDK's loader lets the binaries start.
+        run: |
+          & package\whisper-vulkan\whisper-cli.exe --help | Select-Object -First 5
+          if ($LASTEXITCODE -ne 0) { throw "whisper-cli --help failed ($LASTEXITCODE)" }
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.WHISPER_TAG }}
+          name: whisper.cpp ${{ env.WHISPER_TAG }} (Vulkan, Windows x64)
+          body: |
+            whisper.cpp ${{ env.WHISPER_TAG }} built with Vulkan (GGML_VULKAN) for Windows x64: speech recognition on AMD, Intel and NVIDIA graphics cards.
+            Unzip; the folder holds whisper-cli.exe, whisper-server.exe and the ggml DLLs. vulkan-1.dll comes with the graphics driver.
+            Built by this repository's workflow from ggml-org/whisper.cpp (MIT); used by Pal Engine.
+          files: |
+            whisper-vulkan-bin-x64.zip
+            whisper-vulkan-bin-x64.zip.sha256
